@@ -20,7 +20,7 @@ ___  ___                  _        _
 
 # gui settings
 UPDATE_INTERVAL_MS = 3000
-PLANE_TTL_MS = 12000
+PLANE_TTL_MS = 35000
 CLUSTER_DIST_PX = 45
 FPS = 60
 
@@ -37,13 +37,17 @@ COLOR_TEXT_MUTED = (100, 120, 130)
 LOCAL_AIRLINE_MAP = {
     "KZR": "Air Astana",
     "VSX": "SCAT Airlines",
+    "VSW": "SCAT Airlines",
     "KGA": "Qazaq Air",
+    "QAZ": "Qazaq Air",
     "THY": "Turkish Airlines",
     "CSN": "China Southern",
     "AHY": "AZAL / Azerbaijan",
     "FDB": "flydubai",
     "UAE": "Emirates",
     "AFL": "Aeroflot",
+    "RAM": "Royal Air Maroc",
+    "IBB": "Binter Canarias",
 }
 
 
@@ -52,20 +56,70 @@ def clear_screen():
 
 
 def load_icao_database():
-  url = "https://raw.githubusercontent.com/jpatokal/openflights/master/data/airlines.dat"
   mapping = LOCAL_AIRLINE_MAP.copy()
+  headers = {
+      "User-Agent": (
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+      )
+  }
+
+  
   try:
-    resp = requests.get(url, timeout=4)
+    url_fr24 = "https://www.flightradar24.com/_json/airlines.json"
+    resp = requests.get(url_fr24, headers=headers, timeout=5)
+    if resp.status_code == 200:
+      data = resp.json()
+      rows = data.get("rows", [])
+      for item in rows:
+        icao = item.get("ICAO") or item.get("Code")
+        name = item.get("Name")
+        if icao and name:
+          mapping[icao.strip().upper()] = name.strip()
+  except Exception:
+    pass
+
+ 
+  try:
+    url_of = "https://raw.githubusercontent.com/jpatokal/openflights/master/data/airlines.dat"
+    resp = requests.get(url_of, timeout=4)
     if resp.status_code == 200:
       reader = csv.reader(io.StringIO(resp.text))
       for row in reader:
         if len(row) >= 5:
           name, icao = row[1], row[4]
           if len(icao) == 3 and icao != "\\N":
-            mapping[icao] = name
+            if icao not in mapping:
+              mapping[icao] = name
   except Exception:
     pass
+
   return mapping
+
+
+def get_airline_name(callsign, airline_db):
+  cs = (callsign or "").strip().upper()
+  if not cs:
+    return "Unknown"
+
+  prefix = cs[:3]
+
+  
+  if prefix in airline_db:
+    return airline_db[prefix]
+
+  # Бортовые номера частных джетов
+  if re.match(r"^N\d+[A-Z]?$", cs):
+    return "Private (USA)"
+  if cs.startswith(
+      ("UP-", "RA-", "EX-", "4K-", "EZ-", "M-", "VP-", "VQ-", "P4-")
+  ):
+    return f"Private ({cs})"
+
+  
+  if len(cs) >= 3:
+    return f"Operator {prefix}"
+
+  return f"Flight {cs}"
 
 
 def fetch_fr24_data(my_lat, my_lon):
@@ -123,10 +177,6 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
   running = True
   clock = pygame.time.Clock()
 
-  def get_airline_name(callsign):
-    prefix = callsign[:3].upper() if len(callsign) >= 3 else ""
-    return airline_db.get(prefix, f"Airline ({prefix})")
-
   while running:
     now = pygame.time.get_ticks()
     scr_w, scr_h = screen.get_size()
@@ -149,10 +199,12 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
     pygame.draw.circle(screen, (255, 255, 255), (center_x, center_y), 4)
     pygame.draw.circle(screen, COLOR_PLANE, (center_x, center_y), 8, 1)
 
-    # api
+    # api update
     if now - last_update > UPDATE_INTERVAL_MS or last_update == 0:
       fresh_data = fetch_fr24_data(my_lat, my_lon)
-      if fresh_data:
+      
+      
+      if fresh_data is not None:
         for f in fresh_data:
           k = f["callsign"]
           if k not in ram_cache:
@@ -163,17 +215,19 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
             ram_cache[k]["dying"] = False
           ram_cache[k]["last_seen"] = now
 
-      for k, plane in list(ram_cache.items()):
-        if not plane["dying"] and (now - plane["last_seen"] > PLANE_TTL_MS):
-          plane["dying"] = True
-          plane["death_start"] = now
-      last_update = now
+        
+        for k, plane in list(ram_cache.items()):
+          if not plane["dying"] and (now - plane["last_seen"] > PLANE_TTL_MS):
+            plane["dying"] = True
+            plane["death_start"] = now
+
+        last_update = now
 
     drawable = []
     for k, f in list(ram_cache.items()):
       if f.get("dying"):
         elapsed = now - f["death_start"]
-        if elapsed > 1800:
+        if elapsed > 2000:
           del ram_cache[k]
           continue
         if (elapsed // 300) % 2 != 0:
@@ -222,7 +276,9 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
       screen.blit(rotated, rect.topleft)
 
       display_tag = (
-          get_airline_name(f["callsign"]) if show_airline else f["model"]
+          get_airline_name(f["callsign"], airline_db)
+          if show_airline
+          else f["model"]
       )
       txt1 = font.render(
           f"{display_tag} {f['callsign']}", True, COLOR_TEXT_PRIMARY
@@ -335,7 +391,7 @@ def main_menu():
       input("\nPress Enter to return to the main menu")
 
     elif choice == "3":
-      print("\nMountain Flight Radar ")
+      print("\nMountain Flight Radar v1.2 ")
       print("A Python programme for tracking flights and aircraft in your area.")
       print("GitHub: https://github.com/retroggen/mountain")
       print("Telegram: https://t.me/pelemu")
