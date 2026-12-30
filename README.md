@@ -1,12 +1,14 @@
 # Mountain Flight Radar
 
-A Python programme to track flights and aircraft in your area.
+A desktop flight radar built with Python and Pygame. Choose a location on the map or enter decimal coordinates, then explore nearby aircraft in the radar window.
 
 ---
 
 ## ⚡ Features
 
-* **CLI Interactive Menu:** Input custom coordinates and a finite radar range from 1 to 1000 kilometers.
+* **Window-Based Setup:** Select a point on the offline world map or enter decimal latitude and longitude. Start, help, about, and location changes are available in the UI.
+* **Mouse-Wheel Zoom:** The radar opens at 250 km. Scroll up to zoom in and down to zoom out, between 1 and 1000 km. Background flight requests follow the current radius.
+* **Offline Location Map:** Pan and zoom an overview map with country outlines and major cities. Exact coordinates can be entered in the fields; the map does not provide street-level detail.
 * **Responsive Networking:** Flight and airline data load in background threads; failed flight requests retry with increasing delays up to 30 seconds.
 * **Geographic Radar:** Great-circle distances keep aircraft positions accurate across latitudes, and only aircraft within the selected radius are displayed.
 * **Dynamic ESP HUD:** Real-time flight rendering using Pygame.
@@ -27,6 +29,8 @@ pip install pygame requests
 python mountain.py
 ```
 
+The application opens its location picker immediately. No terminal input is required. Keep `mountain_ui.py` and `world_map.json` alongside `mountain.py`; cloning or pulling the repository includes both files.
+
 ## 🐧 For Linux users
 
 ```bash
@@ -38,12 +42,27 @@ python mountain.py
 
 ## 🎮 Controls
 
+### Location picker
+
+* **Map Click / Tap:** Set the radar center and fill the latitude/longitude fields.
+* **Map Drag:** Pan the map.
+* **Mouse Wheel:** Zoom the map around the pointer.
+* **Decimal Fields:** Enter latitude from -90 to 90 and longitude from -180 to 180, using a dot as the decimal separator. Tab switches fields; Ctrl/Cmd+A and Ctrl/Cmd+V are supported.
+* **Show point on map:** Center the map on the entered coordinates.
+* **Start radar / Enter:** Open the radar at the chosen location.
+* **Help / About or F1:** Open the in-window instructions.
+
+### Radar
+
+* **Mouse Wheel over Radar:** Change the radar radius. Scrolling over the sidebar does not change it.
 * **Aircraft Click / Tap:** Select the nearest visible aircraft within 24 pixels and open its details.
 * **Empty Radar Click / Tap:** Clear the selection, except near the radar center.
 * **Details X:** Close the aircraft card.
 * **Center Click / Tap:** Toggle label mode (Aircraft Model ↔ Airline Name) when no aircraft is under the pointer.
 * **F11:** Toggle Fullscreen mode.
-* **ESC:** Exit radar view and return to the main CLI menu.
+* **Change location / L / ESC:** Return to the map and coordinate fields, keeping the previous location.
+* **F1:** Open help. Escape closes help first when it is open.
+* **Window Close:** Exit the application.
 
 ## 🧪 Tests
 
@@ -53,7 +72,13 @@ After installing the dependencies, run:
 python -m unittest discover -s tests -v
 ```
 
-The tests use a headless Pygame display and mocked network responses. They cover retry delays, shutdown during blocked requests, offline track expiry, geographic projection, radius filtering, input validation, aircraft selection, card updates, and selection cleanup.
+The tests use a headless Pygame display and mocked network responses. They cover networking, offline track expiry, geographic projection, aircraft selection, mouse-wheel zoom, changing request bounds, map interaction, decimal input, validation errors, and UI navigation.
+
+## Map data
+
+`world_map.json` contains country outlines from Natural Earth 1:110m and cities from Natural Earth 1:50m. Natural Earth data is [public domain](https://www.naturalearthdata.com/about/terms-of-use/). Original source blob identifiers are included in the JSON file.
+
+Sources: [countries](https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_110m_admin_0_countries.geojson), [populated places](https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_50m_populated_places_simple.geojson).
 
 ## 💬 Contact & Links
 

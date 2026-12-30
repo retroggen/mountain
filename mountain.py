@@ -4,22 +4,14 @@ import math
 import os
 import queue
 import re
-import sys
 import threading
 import time
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 import requests
 
-ASCII_BANNER = r"""
-___  ___                  _        _       
-|  \/  |                 | |      (_)      
-| .  . | ___  _   _ _ __ | |_ __ _ _ _ __  
-| |\/| |/ _ \| | | | '_ \| __/ _` | | '_ \ 
-| |  | | (_) | |_| | | | | || (_| | | | | |
-\_|  |_/\___/ \__,_|_| |_|\__\__,_|_|_| |_|
-                                           
-                                           
-"""
+from mountain_ui import button, draw_help_overlay, run_location_picker
 
 # gui settings
 UPDATE_INTERVAL_MS = 3000
@@ -29,6 +21,8 @@ PLANE_FADE_MS = 2000
 EARTH_RADIUS_KM = 6371.0
 MIN_RADAR_RANGE_KM = 1.0
 MAX_RADAR_RANGE_KM = 1000.0
+DEFAULT_RADAR_RANGE_KM = 250.0
+ZOOM_FACTOR = 1.25
 CLUSTER_DIST_PX = 45
 FPS = 60
 AIRCRAFT_HIT_RADIUS_PX = 24
@@ -60,10 +54,6 @@ LOCAL_AIRLINE_MAP = {
     "RAM": "Royal Air Maroc",
     "IBB": "Binter Canarias",
 }
-
-
-def clear_screen():
-  os.system("cls" if os.name == "nt" else "clear")
 
 
 def load_icao_database():
@@ -210,7 +200,8 @@ def poll_flights(my_lat, my_lon, radius_km, updates, stop_event):
   normal_delay = UPDATE_INTERVAL_MS / 1000.0
   retry_delay = normal_delay
   while not stop_event.is_set():
-    fresh_data = fetch_fr24_data(my_lat, my_lon, radius_km)
+    current_radius = radius_km() if callable(radius_km) else radius_km
+    fresh_data = fetch_fr24_data(my_lat, my_lon, current_radius)
     if stop_event.is_set():
       return
     if fresh_data is None:
@@ -259,6 +250,27 @@ def radar_offset_km(my_lat, my_lon, lat, lon):
   distance = EARTH_RADIUS_KM * math.atan2(math.hypot(east, north), dot)
   bearing = math.atan2(east, north)
   return distance * math.sin(bearing), distance * math.cos(bearing)
+
+
+def zoom_radar_range(radius, steps):
+  steps = max(-100, min(100, steps))
+  return max(MIN_RADAR_RANGE_KM,
+             min(MAX_RADAR_RANGE_KM, radius * ZOOM_FACTOR ** -steps))
+
+
+class RadarRange:
+  def __init__(self, radius):
+    self._radius = radius
+    self._lock = threading.Lock()
+
+  def get(self):
+    with self._lock:
+      return self._radius
+
+  def zoom(self, steps):
+    with self._lock:
+      self._radius = zoom_radar_range(self._radius, steps)
+      return self._radius
 
 
 def get_radar_layout(width, height):
@@ -343,15 +355,15 @@ def draw_aircraft_panel(screen, panel_rect, plane, airline_db,
       for label, value in fields:
         y = text(label, y, COLOR_TEXT_MUTED, font_ui)
         y = text(value, y + 3) + 16
-      if y + 55 < panel_rect.height:
+      if y + 115 < panel_rect.height:
         text("Click empty radar space to clear the selection.",
-             panel_rect.bottom - 48, COLOR_TEXT_MUTED, font_ui)
+             panel_rect.bottom - 112, COLOR_TEXT_MUTED, font_ui)
   finally:
     screen.set_clip(previous_clip)
   return close_rect
 
 
-def run_radar_gui(my_lat, my_lon, target_radius_km):
+def run_radar_gui(my_lat, my_lon, target_radius_km=DEFAULT_RADAR_RANGE_KM):
   target_radius_km = parse_radar_range(target_radius_km)
   if target_radius_km is None:
     raise ValueError("Radar range must be between 1 and 1000 kilometers")
@@ -370,13 +382,17 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
   show_airline = False
   selected_callsign = None
   running = True
+  result = "quit"
+  help_open = False
+  help_close = None
+  radar_range = RadarRange(target_radius_km)
   clock = pygame.time.Clock()
   stop_event = threading.Event()
   flight_updates = queue.Queue(maxsize=1)
   airline_updates = queue.Queue(maxsize=1)
   workers = [
       threading.Thread(target=poll_flights,
-                       args=(my_lat, my_lon, target_radius_km,
+                       args=(my_lat, my_lon, radar_range.get,
                              flight_updates, stop_event), daemon=True),
       threading.Thread(target=load_airlines_in_background,
                        args=(airline_updates, stop_event), daemon=True),
@@ -387,6 +403,7 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
       worker.start()
     while running:
       now = time.monotonic() * 1000.0
+      target_radius_km = radar_range.get()
       scr_w, scr_h = screen.get_size()
       radar_rect, panel_rect = get_radar_layout(scr_w, scr_h)
       center_x, center_y = radar_rect.center
@@ -505,7 +522,7 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
       # overlay
       mode_str = "AIRLINE NAME" if show_airline else "AIRCRAFT MODEL"
       info_str = (
-          f"MODE: {mode_str} | RADAR: {target_radius_km}km | PLANES IN RAM:"
+          f"MODE: {mode_str} | RADAR: {target_radius_km:.1f}km | PLANES IN RAM:"
           f" {len(ram_cache)}"
       )
       txt_ui = font_ui.render(info_str, True, COLOR_TEXT_MUTED)
@@ -516,14 +533,37 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
           screen, panel_rect, selected_plane, airline_db,
           my_lat, my_lon, font, font_ui, font_title
       )
+      location_rect = pygame.Rect(panel_rect.x + 18, scr_h - 48,
+                                  max(1, panel_rect.width - 36), 30)
+      button(screen, location_rect, "Change location", font_ui)
+      controls = font_ui.render("Wheel: zoom  |  F1: help", True, COLOR_TEXT_MUTED)
+      screen.blit(controls, (panel_rect.x + 18, scr_h - 75))
+      if help_open:
+        help_close = draw_help_overlay(screen, font_ui, font_title)
       pygame.display.flip()
 
       for event in pygame.event.get():
         if event.type == pygame.QUIT:
           running = False
+        elif event.type == pygame.KEYDOWN and event.key == pygame.K_F11:
+          pygame.display.toggle_fullscreen()
+        elif help_open:
+          if ((event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_F1))
+              or (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+                  and help_close is not None and help_close.collidepoint(event.pos))):
+            help_open = False
+        elif event.type == pygame.MOUSEWHEEL:
+          if radar_rect.collidepoint(pygame.mouse.get_pos()):
+            radius = radar_range.zoom(event.y)
+            pygame.display.set_caption(
+                f"Mountain Flight Radar [{my_lat}, {my_lon}] - {radius:.1f}km"
+            )
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
           mx, my = event.pos
-          if close_rect is not None and close_rect.collidepoint(event.pos):
+          if location_rect.collidepoint(event.pos):
+            result = "location"
+            running = False
+          elif close_rect is not None and close_rect.collidepoint(event.pos):
             selected_callsign = None
           elif radar_rect.collidepoint(event.pos):
             clicked_callsign = pick_aircraft(filtered, event.pos)
@@ -534,9 +574,10 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
             else:
               selected_callsign = None
         elif event.type == pygame.KEYDOWN:
-          if event.key == pygame.K_F11:
-            pygame.display.toggle_fullscreen()
-          elif event.key == pygame.K_ESCAPE:
+          if event.key == pygame.K_F1:
+            help_open = True
+          elif event.key in (pygame.K_ESCAPE, pygame.K_l):
+            result = "location"
             running = False
 
       clock.tick(FPS)
@@ -544,6 +585,7 @@ def run_radar_gui(my_lat, my_lon, target_radius_km):
   finally:
     stop_event.set()
     pygame.quit()
+  return result
 
 
 def parse_coordinates(coords_str):
@@ -571,75 +613,15 @@ def parse_radar_range(value):
   return None
 
 
-def main_menu():
+def main():
+  coordinates = None
   while True:
-    clear_screen()
-    print(ASCII_BANNER)
-    print("[ 1 ] - Get Started.")
-    print("[ 2 ] - Instructions.")
-    print("[ 3 ] - About the Project.")
-    print("[ 0 ] - Exit.")
-    print()
-
-    choice = input("Select an option > ").strip()
-
-    if choice == "1":
-      coords_input = input(
-          "\nEnter the coordinates in the following format: 07.2512, 05.1409\n> "
-      ).strip()
-      parsed = parse_coordinates(coords_input)
-
-      if not parsed:
-        input(
-            "\nIncorrect format. Please try again. Press Enter to return to"
-            " the main menu"
-        )
-        continue
-
-      lat, lon = parsed
-
-      range_input = input(
-          "\nEnter the radar range from 1 to 1000 kilometers"
-          " (for example, 250)\n> "
-      ).strip()
-      radar_range = parse_radar_range(range_input)
-      if radar_range is None:
-        input(
-            "\nEnter a finite number from 1 to 1000. Press Enter to return to"
-            " the main menu"
-        )
-        continue
-
-      # launch
-      clear_screen()
-      print("\n[+] Launching Mountain Radar...")
-      run_radar_gui(lat, lon, radar_range)
-
-    elif choice == "2":
-      print(
-          "\nTo get started, enter 1 in the main menu and follow the"
-          " instructions"
-      )
-      print(
-          "In the radar view, tap the centre to switch from the aircraft model"
-          " to its airline."
-      )
-      print("Click an aircraft to highlight it and open its flight details.")
-      print("Click empty radar space or the card's X to clear the selection.")
-      input("\nPress Enter to return to the main menu")
-
-    elif choice == "3":
-      print("\nMountain Flight Radar v1.2 ")
-      print("A Python programme for tracking flights and aircraft in your area.")
-      print("GitHub: https://github.com/retroggen/mountain")
-      print("Telegram: https://t.me/pelemu")
-      input("\nPress Enter to return to the main menu")
-
-    elif choice == "0":
-      clear_screen()
-      print("Exiting Mountain Flight Radar. Goodbye!")
-      sys.exit(0)
+    coordinates = run_location_picker(parse_coordinates, coordinates)
+    if coordinates is None:
+      return
+    if run_radar_gui(*coordinates) != "location":
+      return
 
 
 if __name__ == "__main__":
-  main_menu()
+  main()
