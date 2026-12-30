@@ -1,5 +1,6 @@
 import math
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import queue
 import sys
@@ -257,6 +258,157 @@ class GuiTests(unittest.TestCase):
     def test_escape_closes_the_radar_and_signals_workers(self):
         event = mountain.pygame.event.Event(mountain.pygame.KEYDOWN, key=mountain.pygame.K_ESCAPE)
         self.assertEqual(self.run_one_frame([], event=event), 0)
+
+
+class SelectionTests(unittest.TestCase):
+    def click(self, position):
+        return mountain.pygame.event.Event(
+            mountain.pygame.MOUSEBUTTONDOWN, button=1, pos=position
+        )
+
+    def aircraft_position(self, item, size=(1200, 800)):
+        radar_rect, _ = mountain.get_radar_layout(*size)
+        scale = max(1, min(radar_rect.size) // 2 - 20) / 250
+        east, north = mountain.radar_offset_km(0, 0, item['lat'], item['lon'])
+        return (round(radar_rect.centerx + east * scale),
+                round(radar_rect.centery - north * scale))
+
+    def run_frames(self, flights, event_batches, updates=None, times=None,
+                   size=(1200, 800), screenshot=None, screenshot_frame=1):
+        states, icons = [], []
+        updates = updates or {}
+        times = times or [1000 + 100 * i for i in range(len(event_batches))]
+        pending = []
+        original_panel = mountain.draw_aircraft_panel
+        original_set_mode = mountain.pygame.display.set_mode
+
+        def start_immediately(target, args, daemon):
+            return SimpleNamespace(start=lambda: target(*args))
+
+        def publish(lat, lon, radius, queue, stop):
+            pending.append(queue)
+            queue.put((times[0], flights))
+
+        def panel(screen, rectangle, selected, *args):
+            result = original_panel(screen, rectangle, selected, *args)
+            states.append(dict(selected) if selected else None)
+            icons.append(rotate.call_count - sum(icons))
+            if screenshot is not None and len(states) - 1 == screenshot_frame:
+                mountain.pygame.image.save(screen, str(screenshot))
+            return result
+
+        def events():
+            index = len(states) - 1
+            if index in updates:
+                pending[0].put_nowait((times[index + 1], updates[index]))
+            batch = list(event_batches[index])
+            if index == len(event_batches) - 1:
+                batch.append(mountain.pygame.event.Event(mountain.pygame.QUIT))
+            return batch
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(mountain.threading, 'Thread', side_effect=start_immediately))
+            stack.enter_context(patch.object(mountain, 'poll_flights', side_effect=publish))
+            stack.enter_context(patch.object(mountain, 'load_airlines_in_background'))
+            stack.enter_context(patch.object(mountain.time, 'monotonic', side_effect=lambda: times[len(states)] / 1000))
+            stack.enter_context(patch.object(mountain.pygame.event, 'get', side_effect=events))
+            stack.enter_context(patch.object(mountain, 'draw_aircraft_panel', side_effect=panel))
+            stack.enter_context(patch.object(mountain.pygame.display, 'set_mode', side_effect=lambda *args: original_set_mode(size)))
+            rotate = stack.enter_context(patch.object(mountain.pygame.transform, 'rotate', wraps=mountain.pygame.transform.rotate))
+            mountain.run_radar_gui(0, 0, 250)
+        return states, icons
+
+    def test_hit_testing_picks_nearest_visible_aircraft(self):
+        planes = [dict(data=flight('A'), sx=100, sy=100),
+                  dict(data=flight('B'), sx=120, sy=100)]
+        self.assertEqual(mountain.pick_aircraft(planes, (117, 100)), 'B')
+        self.assertEqual(mountain.pick_aircraft(planes, (100, 124)), 'A')
+        self.assertIsNone(mountain.pick_aircraft(planes, (100, 125)))
+        self.assertIsNone(mountain.pick_aircraft([], (100, 100)))
+
+    def test_clicking_aircraft_opens_its_card(self):
+        item = flight('KZR901')
+        states, _ = self.run_frames([item], [[self.click(self.aircraft_position(item))], []])
+        self.assertIsNone(states[0])
+        self.assertEqual(states[1]['callsign'], 'KZR901')
+
+    def test_empty_radar_click_clears_selection(self):
+        item = flight()
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [self.click((50, 50))], []
+        ])
+        self.assertEqual(states[1]['callsign'], item['callsign'])
+        self.assertIsNone(states[2])
+
+    def test_card_close_button_clears_selection(self):
+        item = flight()
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [self.click((1177, 25))], []
+        ])
+        self.assertIsNone(states[2])
+
+    def test_sidebar_click_preserves_selection(self):
+        item = flight()
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [self.click((1000, 250))], []
+        ])
+        self.assertEqual(states[2]['callsign'], item['callsign'])
+
+    def test_card_refreshes_data_for_the_selected_callsign(self):
+        item = flight()
+        changed = dict(item, speed_kmh=700, alt_m=9000, lon=1.1)
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [], []
+        ], updates={1: [changed]})
+        self.assertEqual(states[2]['speed_kmh'], 700)
+        self.assertEqual(states[2]['alt_m'], 9000)
+        self.assertEqual(states[2]['lon'], 1.1)
+
+    def test_card_shows_lost_signal_then_clears_when_track_expires(self):
+        item = flight()
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [], [], []
+        ], times=[1000, 1100, 37000, 39000])
+        self.assertTrue(states[2]['dying'])
+        self.assertIsNone(states[3])
+
+    def test_selection_clears_when_aircraft_leaves_the_radius(self):
+        item = flight()
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [], []
+        ], updates={1: [dict(item, lon=3)]})
+        self.assertIsNone(states[2])
+
+    def test_selected_aircraft_remains_visible_in_a_cluster(self):
+        item = flight('SELECTED')
+        states, icons = self.run_frames([item], [
+            [self.click(self.aircraft_position(item))], [], []
+        ], updates={1: [item, flight('B', lon=1.01), flight('C', lon=1.02)]})
+        self.assertEqual(states[2]['callsign'], 'SELECTED')
+        self.assertEqual(icons[2], 1)
+
+    def test_aircraft_at_center_is_selected_instead_of_toggling_labels(self):
+        item = flight(lon=0)
+        states, _ = self.run_frames([item], [[self.click((450, 400))], []])
+        self.assertEqual(states[1]['callsign'], item['callsign'])
+
+    def test_selection_works_in_a_smaller_window(self):
+        item = flight()
+        size = (800, 500)
+        states, _ = self.run_frames([item], [
+            [self.click(self.aircraft_position(item, size))], []
+        ], size=size)
+        self.assertEqual(states[1]['callsign'], item['callsign'])
+
+    def test_panel_wraps_long_operator_names_within_its_width(self):
+        mountain.pygame.font.init()
+        try:
+            font = mountain.pygame.font.SysFont('consolas', 13)
+            lines = mountain.wrap_panel_text('InternationalAirlineWithAVeryLongName Regional Services', font, 90)
+            self.assertTrue(all(font.size(line)[0] <= 90 for line in lines))
+            self.assertGreater(len(lines), 1)
+        finally:
+            mountain.pygame.font.quit()
 
 
 if __name__ == '__main__':
